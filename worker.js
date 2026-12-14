@@ -2,7 +2,7 @@
 // 绑定: KV 命名空间 MONITORS；环境变量: ADMIN_PASSWORD（必填）, TG_TOKEN/TG_CHAT（可选）
 // Cron: 每分钟触发 scheduled 检查全部监控（wrangler.toml 里配 crons = ["* * * * *"]）
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-async function load(env){try{return JSON.parse(await env.MONITORS.get('monitors')||'[]')}catch{return[]}}
+async function load(env){try{const a=JSON.parse(await env.MONITORS.get('monitors')||'[]');return Array.isArray(a)?a.filter(m=>m&&typeof m==='object'&&m.url).map(m=>({name:String(m.name||'监控'),url:String(m.url),type:m.type||'https',group:m.group||'默认分组',codes:m.codes||'200-399',up:!!m.up,code:m.code||0,msg:m.msg||'',latency:m.latency||0,checked:m.checked||0,history:Array.isArray(m.history)?m.history:[],alerted:!!m.alerted})):[]}catch{return[]}}
 async function save(env,m){await env.MONITORS.put('monitors',JSON.stringify(m))}
 async function dbInit(env){if(!env.DB)return;await env.DB.prepare("ALTER TABLE events ADD COLUMN code INTEGER").run().catch(()=>{});await env.DB.batch([env.DB.prepare("CREATE TABLE IF NOT EXISTS checks(id INTEGER PRIMARY KEY AUTOINCREMENT,url TEXT,up INTEGER,latency INTEGER,msg TEXT,ts INTEGER)"),env.DB.prepare("CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY AUTOINCREMENT,url TEXT,name TEXT,kind TEXT,ts INTEGER,code INTEGER)")]);}
 async function dbLog(env,list,prev){if(!env.DB)return;try{await dbInit(env);const stmts=[];for(const m of list){stmts.push(env.DB.prepare("INSERT INTO checks(url,up,latency,msg,ts) VALUES(?,?,?,?,?)").bind(m.url,m.up?1:0,m.latency||0,m.msg||'',Date.now()));const o=(prev||[]).find(x=>x.url===m.url);if(o&&o.up!==m.up)stmts.push(env.DB.prepare("INSERT INTO events(url,name,kind,ts,code) VALUES(?,?,?,?,?)").bind(m.url,m.name,m.up?'恢复':'故障',Date.now(),m.code||0));}if(stmts.length)await env.DB.batch(stmts);}catch(e){}}
@@ -189,7 +189,7 @@ export default{
       return Response.redirect(u.origin+(u.pathname==='/addgroup'?'/?view=groups':'/'),302);
     }
     if(u.pathname==='/'&&!u.searchParams.get('view')&&!authed(req,env))return Response.redirect(new URL('/login',req.url),302);
-    let ev=[];try{if(env.DB){await dbInit(env);const r=await env.DB.prepare("SELECT name,url,kind,ts,code FROM events ORDER BY id DESC LIMIT 50").all();ev=r.results||[];}}catch(e){}
-    return new Response(page(await load(env),authed(req,env),req.cf||{},u.searchParams.get('view')||'',JSON.parse(await env.MONITORS.get('groups').catch(()=>null)||'[]'),ev),{headers:{'Content-Type':'text/html;charset=utf-8'}});
+    let ev=[];const groupsRaw=await env.MONITORS.get('groups').catch(()=>null);try{if(env.DB){await dbInit(env);const r=await env.DB.prepare("SELECT name,url,kind,ts,code FROM events ORDER BY id DESC LIMIT 50").all();ev=r.results||[];}}catch(e){}
+    return new Response(page(await load(env),authed(req,env),req.cf||{},u.searchParams.get('view')||'',(()=>{try{return JSON.parse(groupsRaw||'[]')}catch{return[]}})(),ev),{headers:{'Content-Type':'text/html;charset=utf-8'}});
   }
 };
