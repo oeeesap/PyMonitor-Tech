@@ -2,8 +2,10 @@
 // 绑定: KV 命名空间 MONITORS；环境变量: ADMIN_PASSWORD（必填）, TG_TOKEN/TG_CHAT（可选）
 // Cron: 每分钟触发 scheduled 检查全部监控（wrangler.toml 里配 crons = ["* * * * *"]）
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-async function load(env){try{const a=JSON.parse(await env.MONITORS.get('monitors')||'[]');return Array.isArray(a)?a.filter(m=>m&&typeof m==='object'&&m.url).map(m=>({name:String(m.name||'监控'),url:String(m.url),type:m.type||'https',group:m.group||'默认分组',codes:m.codes||'200-399',up:!!m.up,code:m.code||0,msg:m.msg||'',latency:m.latency||0,checked:m.checked||0,history:Array.isArray(m.history)?m.history:[],alerted:!!m.alerted})):[]}catch{return[]}}
-async function save(env,m){try{await env.MONITORS.put('monitors',JSON.stringify(m))}catch(e){}}
+async function storeGet(env,k){try{if(env.DB){await env.DB.prepare("CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY,v TEXT)").run();const r=await env.DB.prepare("SELECT v FROM kv WHERE k=?").bind(k).first();if(r&&r.v!=null)return r.v;}}catch(e){} try{return await env.MONITORS.get(k)}catch(e){return null}}
+async function storePut(env,k,v){try{if(env.DB){await env.DB.prepare("CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY,v TEXT)").run();await env.DB.prepare("INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v").bind(k,v).run();return true;}}catch(e){} try{await env.MONITORS.put(k,v);return true}catch(e){return false}}
+async function load(env){try{const a=JSON.parse(await storeGet(env,'monitors')||'[]');return Array.isArray(a)?a.filter(m=>m&&typeof m==='object'&&m.url).map(m=>({name:String(m.name||'监控'),url:String(m.url),type:m.type||'https',group:m.group||'默认分组',codes:m.codes||'200-399',up:!!m.up,code:m.code||0,msg:m.msg||'',latency:m.latency||0,checked:m.checked||0,history:Array.isArray(m.history)?m.history:[],alerted:!!m.alerted})):[]}catch{return[]}}
+async function save(env,m){return storePut(env,'monitors',JSON.stringify(m))}
 async function dbInit(env){if(!env.DB)return;await env.DB.prepare("ALTER TABLE events ADD COLUMN code INTEGER").run().catch(()=>{});await env.DB.batch([env.DB.prepare("CREATE TABLE IF NOT EXISTS checks(id INTEGER PRIMARY KEY AUTOINCREMENT,url TEXT,up INTEGER,latency INTEGER,msg TEXT,ts INTEGER)"),env.DB.prepare("CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY AUTOINCREMENT,url TEXT,name TEXT,kind TEXT,ts INTEGER,code INTEGER)")]);}
 async function dbLog(env,list,prev){if(!env.DB)return;try{await dbInit(env);const stmts=[];for(const m of list){stmts.push(env.DB.prepare("INSERT INTO checks(url,up,latency,msg,ts) VALUES(?,?,?,?,?)").bind(m.url,m.up?1:0,m.latency||0,m.msg||'',Date.now()));const o=(prev||[]).find(x=>x.url===m.url);if(o&&o.up!==m.up)stmts.push(env.DB.prepare("INSERT INTO events(url,name,kind,ts,code) VALUES(?,?,?,?,?)").bind(m.url,m.name,m.up?'恢复':'故障',Date.now(),m.code||0));}if(stmts.length)await env.DB.batch(stmts);}catch(e){}}
 function codeExpected(code,rule){for(const part of String(rule).split(/[,，;；\s]+/).filter(Boolean)){const p=part.toLowerCase();if(/^\dxx$/.test(p)&&Math.floor(code/100)===+p[0])return true;const m=p.match(/^(\d+)-(\d+)$/);if(m&&code>=+m[1]&&code<=+m[2])return true;if(/^\d+$/.test(p)&&code===+p)return true;}return false;}
@@ -29,7 +31,7 @@ async function runChecks(env){
   const list=await load(env); if(!list.length)return;
   const out=await Promise.all(list.map(checkOne));
   // 状态变化发 Telegram
-  let tgToken=env.TG_TOKEN,tgChat=env.TG_CHAT;try{const c=JSON.parse(await env.MONITORS.get('tg')||'{}');tgToken=c.token||tgToken;tgChat=c.chat||tgChat;}catch(e){} if(tgToken&&tgChat){
+  let tgToken=env.TG_TOKEN,tgChat=env.TG_CHAT;try{const c=JSON.parse(await storeGet(env,'tg')||'{}');tgToken=c.token||tgToken;tgChat=c.chat||tgChat;}catch(e){} if(tgToken&&tgChat){
     for(let i=0;i<out.length;i++){
       // 用 alerted 标记避免重复推；新加监控首次就离线、或部署前已离线未推过的，都补推一次
       const needFault=!out[i].up&&!list[i].alerted;
@@ -41,10 +43,10 @@ async function runChecks(env){
       }
     }
   }
-  await dbLog(env,out,list);
+  const anyChange=out.some((m,i)=>m.up!==list[i].up||m.alerted!==list[i].alerted); if(anyChange||new Date().getMinutes()%10===0)await dbLog(env,out,list);
   const cur=await load(env);const byUrl=new Map(out.map(m=>[m.url,m]));const merged=cur.map(m=>byUrl.get(m.url)||m);
-  const changed=out.some((m,i)=>m.up!==list[i].up); if(changed||new Date().getMinutes()%10===0)await save(env,merged);
-  if(new Date().getHours()===0&&new Date().getMinutes()===0){try{await env.MONITORS.put('backup-'+new Date().toISOString().slice(0,10),JSON.stringify(out));}catch(e){}}
+  if(anyChange||new Date().getMinutes()%5===0)await save(env,merged);
+  if(new Date().getHours()===0&&new Date().getMinutes()===0){await storePut(env,'backup-'+new Date().toISOString().slice(0,10),JSON.stringify(out));}
 }
 function authed(req,env){
   const c=req.headers.get('Cookie')||'';
@@ -174,22 +176,22 @@ export default{
       if(!authed(req,env))return new Response('请先登录',{status:401});
       const f=await req.formData(); let list=await load(env);
       if(u.pathname==='/add'){let url=String(f.get('url')).trim();const type=String(f.get('type')||'https');if((type==='http'||type==='https')&&!/^https?:\/\//.test(url))url=type+'://'+url;if(['tcp','mysql','mariadb','ping'].includes(type))url=cleanHostPort(url);
-        list.push({name:String(f.get('name')),url,type,group:String(f.get('group')||'默认分组'),codes:String(f.get('codes')||'200-399')}); await save(env,list);}
-      if(u.pathname==='/tg'){await env.MONITORS.put('tg',JSON.stringify({token:String(f.get('token')||'').trim(),chat:String(f.get('chat')||'').trim()}));}
-      if(u.pathname==='/tgtest'){let tk=env.TG_TOKEN,ch=env.TG_CHAT;try{const c=JSON.parse(await env.MONITORS.get('tg')||'{}');tk=c.token||tk;ch=c.chat||ch;}catch(e){}
+        const item={name:String(f.get('name')),url,type,group:String(f.get('group')||'默认分组'),codes:String(f.get('codes')||'200-399')}; const ix=list.findIndex(m=>m.url===url); if(ix>=0)list[ix]={...list[ix],...item}; else list.push(item); if(!await save(env,list))return new Response('添加失败：存储写入失败（KV 每日限额可能已满），请稍后再试或检查 D1 绑定 DB。',{status:500,headers:{'Content-Type':'text/plain;charset=utf-8'}});}
+      if(u.pathname==='/tg'){await storePut(env,'tg',JSON.stringify({token:String(f.get('token')||'').trim(),chat:String(f.get('chat')||'').trim()}));}
+      if(u.pathname==='/tgtest'){let tk=env.TG_TOKEN,ch=env.TG_CHAT;try{const c=JSON.parse(await storeGet(env,'tg')||'{}');tk=c.token||tk;ch=c.chat||ch;}catch(e){}
         let msg;
         if(!tk||!ch)msg='❌ 还没保存 Bot Token / Chat ID，先在设置里填好点“保存电报推送”，再点测试。';
         else{try{const r=await fetch(`https://api.telegram.org/bot${tk}/sendMessage`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({chat_id:ch,text:'✅ PyMonitor Workers 电报推送测试成功'})});const j=await r.json().catch(()=>({}));msg=j.ok?'✅ 测试消息已发出，去电报看看收到没。':`❌ 电报拒绝了：${j.description||('HTTP '+r.status)}。常见原因：Token 不对、Chat ID 不对、或还没给机器人发过 /start。`;}catch(e){msg='❌ 连不上电报接口：'+String(e.message||e).slice(0,120);}}
         return new Response(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><body style="font-family:system-ui;background:#081a36;color:#eaf6ff;padding:24px;line-height:1.7"><p>${esc(msg)}</p><p><a href="/" style="color:#7dd3fc">← 返回 PyMonitor</a></p><script>function toggleGroup(h){let n=h.nextElementSibling;while(n&&!n.classList.contains('ghead')){n.style.display=n.style.display==='none'?'':'none';n=n.nextElementSibling;}}</script></body>`,{headers:{'Content-Type':'text/html;charset=utf-8'}});}
       if(u.pathname==='/restore'){try{let data=JSON.parse(String(f.get('data')||'[]'));if(!Array.isArray(data))data=data.monitors||data.items||data.data||[];data=data.map(m=>({name:m.name||m.title||'监控',url:m.url||m.target||'',group:m.group||m.group_name||'默认分组',codes:m.codes||m.expected_status_codes||'200-399'})).filter(m=>m.url);if(data.length)await save(env,data);}catch(e){}}
-      if(u.pathname==='/addgroup'){const g=String(f.get('group')||'').trim();if(g){let gs=[];try{gs=JSON.parse(await env.MONITORS.get('groups')||'[]')}catch(e){}if(!gs.includes(g))gs.push(g);await env.MONITORS.put('groups',JSON.stringify(gs));}}
+      if(u.pathname==='/addgroup'){const g=String(f.get('group')||'').trim();if(g){let gs=[];try{gs=JSON.parse(await storeGet(env,'groups')||'[]')}catch(e){}if(!gs.includes(g))gs.push(g);await storePut(env,'groups',JSON.stringify(gs));}}
       if(u.pathname==='/codes'){list=list.map(m=>m.url===String(f.get('url'))?{...m,codes:String(f.get('codes')||'200-399'),alerted:false}:m);await save(env,list);await runChecks(env);}
-      if(u.pathname==='/delete'){list=list.filter(m=>m.url!==String(f.get('url'))); await save(env,list);}
+      if(u.pathname==='/delete'){list=list.filter(m=>m.url!==String(f.get('url'))); if(!await save(env,list))return new Response('删除失败：存储写入失败，请稍后再试。',{status:500,headers:{'Content-Type':'text/plain;charset=utf-8'}});}
       if(u.pathname==='/check'){await runChecks(env);}
       return Response.redirect(u.origin+(u.pathname==='/addgroup'?'/?view=groups':'/'),302);
     }
     if(u.pathname==='/'&&!u.searchParams.get('view')&&!authed(req,env))return Response.redirect(new URL('/login',req.url),302);
-    let ev=[];const groupsRaw=await env.MONITORS.get('groups').catch(()=>null);try{if(env.DB){await dbInit(env);const r=await env.DB.prepare("SELECT name,url,kind,ts,code FROM events ORDER BY id DESC LIMIT 50").all();ev=r.results||[];}}catch(e){}
+    let ev=[];const groupsRaw=await storeGet(env,'groups');try{if(env.DB){await dbInit(env);const r=await env.DB.prepare("SELECT name,url,kind,ts,code FROM events ORDER BY id DESC LIMIT 50").all();ev=r.results||[];}}catch(e){}
     return new Response(page(await load(env),authed(req,env),req.cf||{},u.searchParams.get('view')||'',(()=>{try{return JSON.parse(groupsRaw||'[]')}catch{return[]}})(),ev),{headers:{'Content-Type':'text/html;charset=utf-8'}});
   }catch(e){return new Response('出错了：'+String(e&&e.stack||e).slice(0,500),{status:500,headers:{'Content-Type':'text/plain;charset=utf-8'}})}}
 };
