@@ -42,7 +42,8 @@ async function runChecks(env){
     }
   }
   await dbLog(env,out,list);
-  await save(env,out);
+  const cur=await load(env);const byUrl=new Map(out.map(m=>[m.url,m]));const merged=cur.map(m=>byUrl.get(m.url)||m);
+  await save(env,merged);
   try{await env.MONITORS.put('backup-'+new Date().toISOString().slice(0,10),JSON.stringify(out));}catch(e){}
 }
 function authed(req,env){
@@ -96,7 +97,7 @@ ${view==='public'?'#setpanel,#setbtn,form,.proxy,#q,#clock{display:none!importan
 <aside class="side"><div class="brand"><div class="shield">🛡️</div><span>PyMonitor</span></div><div class="label">MONITORING</div>
 <nav class="nav">
 <a class="active" href="/"><i class="ico c1">🧭</i><span>总览仪表盘</span></a>
-<a href="/public"><i class="ico c2">🌐</i><span>公开状态页</span></a>
+<a href="/?view=public"><i class="ico c2">🌐</i><span>公开状态页</span></a>
 <a href="/"><i class="ico c3">📡</i><span>监控项目</span></a>
 <a href="/?view=groups"><i class="ico c4">🗂️</i><span>监控分组</span></a>
 <a href="/?view=offline"><i class="ico c5">⚠️</i><span>故障事件</span></a>
@@ -186,11 +187,6 @@ export default{
       if(u.pathname==='/delete'){list=list.filter(m=>m.url!==String(f.get('url'))); await save(env,list);}
       if(u.pathname==='/check'){await runChecks(env);}
       return Response.redirect(u.origin+(u.pathname==='/addgroup'?'/?view=groups':'/'),302);
-    }
-    if(u.pathname==='/public'||u.pathname==='/status'||(u.pathname==='/'&&u.searchParams.get('view')==='public')){
-      const list=await load(env);const up=list.filter(m=>m.up).length;
-      const rows=list.map(m=>`<div class="row"><span class="dot ${m.up?'on':'off'}"></span><b>${esc(m.name)}</b><span class="st">${m.up?'在线':'离线'}</span><span class="lat">${m.latency??'-'} ms</span><span class="hist">${(m.history||[]).slice(-36).map(h=>`<i class="${h}"></i>`).join('')}</span></div>`).join('');
-      return new Response(`<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="refresh" content="60"><title>服务状态 · PyMonitor</title><style>body{margin:0;font-family:system-ui;background:radial-gradient(800px 500px at 80% -10%,#1d4ed866,transparent),linear-gradient(160deg,#0a1f3d,#061226);color:#eaf6ff;min-height:100vh}.wrap{max-width:860px;margin:0 auto;padding:32px 18px}h1{margin:0 0 6px}.sub{color:#9fc7e8;margin-bottom:22px}.row{display:flex;align-items:center;gap:12px;background:rgba(14,42,80,.75);border:1px solid rgba(56,189,248,.35);border-radius:14px;padding:14px 16px;margin-bottom:10px;flex-wrap:wrap}.dot{width:12px;height:12px;border-radius:50%;flex:none}.on{background:#22e584;box-shadow:0 0 10px #22e584}.off{background:#f87171;box-shadow:0 0 10px #f87171}.st{color:#7dd3fc}.lat{color:#9fc7e8;margin-left:auto}.hist{display:flex;gap:2px;width:100%}.hist i{flex:1;height:14px;border-radius:3px;background:#334155}.hist i.up{background:#22c55e}.hist i.down{background:#ef4444}</style></head><body><div class="wrap"><h1>服务状态</h1><div class="sub">${up} / ${list.length} 在线 · 每分钟自动检测</div>${rows||'<p>暂无监控</p>'}</div></body></html>`,{headers:{'Content-Type':'text/html;charset=utf-8','Cache-Control':'no-store'}});
     }
     if(u.pathname==='/'&&!u.searchParams.get('view')&&!authed(req,env))return Response.redirect(new URL('/login',req.url),302);
     let ev=[];try{if(env.DB){await dbInit(env);const r=await env.DB.prepare("SELECT name,url,kind,ts,code FROM events ORDER BY id DESC LIMIT 50").all();ev=r.results||[];}}catch(e){}
