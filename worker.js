@@ -3,7 +3,7 @@
 // Cron: 每分钟触发 scheduled 检查全部监控（wrangler.toml 里配 crons = ["* * * * *"]）
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 async function load(env){try{const a=JSON.parse(await env.MONITORS.get('monitors')||'[]');return Array.isArray(a)?a.filter(m=>m&&typeof m==='object'&&m.url).map(m=>({name:String(m.name||'监控'),url:String(m.url),type:m.type||'https',group:m.group||'默认分组',codes:m.codes||'200-399',up:!!m.up,code:m.code||0,msg:m.msg||'',latency:m.latency||0,checked:m.checked||0,history:Array.isArray(m.history)?m.history:[],alerted:!!m.alerted})):[]}catch{return[]}}
-async function save(env,m){await env.MONITORS.put('monitors',JSON.stringify(m))}
+async function save(env,m){try{await env.MONITORS.put('monitors',JSON.stringify(m))}catch(e){}}
 async function dbInit(env){if(!env.DB)return;await env.DB.prepare("ALTER TABLE events ADD COLUMN code INTEGER").run().catch(()=>{});await env.DB.batch([env.DB.prepare("CREATE TABLE IF NOT EXISTS checks(id INTEGER PRIMARY KEY AUTOINCREMENT,url TEXT,up INTEGER,latency INTEGER,msg TEXT,ts INTEGER)"),env.DB.prepare("CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY AUTOINCREMENT,url TEXT,name TEXT,kind TEXT,ts INTEGER,code INTEGER)")]);}
 async function dbLog(env,list,prev){if(!env.DB)return;try{await dbInit(env);const stmts=[];for(const m of list){stmts.push(env.DB.prepare("INSERT INTO checks(url,up,latency,msg,ts) VALUES(?,?,?,?,?)").bind(m.url,m.up?1:0,m.latency||0,m.msg||'',Date.now()));const o=(prev||[]).find(x=>x.url===m.url);if(o&&o.up!==m.up)stmts.push(env.DB.prepare("INSERT INTO events(url,name,kind,ts,code) VALUES(?,?,?,?,?)").bind(m.url,m.name,m.up?'恢复':'故障',Date.now(),m.code||0));}if(stmts.length)await env.DB.batch(stmts);}catch(e){}}
 function codeExpected(code,rule){for(const part of String(rule).split(/[,，;；\s]+/).filter(Boolean)){const p=part.toLowerCase();if(/^\dxx$/.test(p)&&Math.floor(code/100)===+p[0])return true;const m=p.match(/^(\d+)-(\d+)$/);if(m&&code>=+m[1]&&code<=+m[2])return true;if(/^\d+$/.test(p)&&code===+p)return true;}return false;}
@@ -43,8 +43,8 @@ async function runChecks(env){
   }
   await dbLog(env,out,list);
   const cur=await load(env);const byUrl=new Map(out.map(m=>[m.url,m]));const merged=cur.map(m=>byUrl.get(m.url)||m);
-  await save(env,merged);
-  try{await env.MONITORS.put('backup-'+new Date().toISOString().slice(0,10),JSON.stringify(out));}catch(e){}
+  const changed=out.some((m,i)=>m.up!==list[i].up); if(changed||new Date().getMinutes()%10===0)await save(env,merged);
+  if(new Date().getHours()===0&&new Date().getMinutes()===0){try{await env.MONITORS.put('backup-'+new Date().toISOString().slice(0,10),JSON.stringify(out));}catch(e){}}
 }
 function authed(req,env){
   const c=req.headers.get('Cookie')||'';
@@ -141,7 +141,7 @@ ${view==='groups'&&admin?`<form method="post" action="/addgroup" style="margin-t
 }
 export default{
   async scheduled(event,env,ctx){ctx.waitUntil(runChecks(env))},
-  async fetch(req,env){
+  async fetch(req,env){try{
     const u=new URL(req.url);
     if(u.pathname==='/login'&&req.method==='GET'){
       return new Response(`<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>登录 · PyMonitor</title><style>body{margin:0;min-height:100vh;display:grid;place-items:center;font-family:system-ui;background:radial-gradient(800px 500px at 80% -10%,#1d4ed866,transparent),linear-gradient(160deg,#0a1f3d,#061226);color:#eaf6ff}.card{width:min(360px,calc(100vw - 32px));padding:28px;border-radius:20px;background:rgba(14,42,80,.85);border:1px solid rgba(56,189,248,.45);box-shadow:0 0 30px rgba(56,189,248,.25);text-align:center}.logo{width:64px;height:64px;margin:0 auto 12px;border-radius:50%;display:grid;place-items:center;font-size:30px;background:radial-gradient(circle at 35% 30%,#7dd3fc,#2563eb);box-shadow:0 0 24px rgba(56,189,248,.7)}input{width:100%;box-sizing:border-box;padding:13px;border-radius:12px;border:1px solid rgba(125,211,252,.5);background:rgba(2,12,28,.75);color:#eaf6ff;margin:14px 0}button{width:100%;padding:13px;border-radius:12px;border:0;background:linear-gradient(135deg,#38bdf8,#2563eb);color:#fff;font-weight:800;cursor:pointer}.pill{display:inline-block;padding:4px 12px;border-radius:999px;background:rgba(34,229,132,.15);color:#34d399;font-size:12px}</style></head><body><div class="card"><div class="logo">🛡️</div><h1 style="margin:0">PyMonitor</h1><p class="pill">● 监控服务运行中</p><form method="post" action="/login"><input type="password" name="password" placeholder="管理员密码" autofocus><button>登录</button></form><p><a href="/" style="color:#7dd3fc">← 返回公开状态页</a></p></div><script>function toggleGroup(h){let n=h.nextElementSibling;while(n&&!n.classList.contains('ghead')){n.style.display=n.style.display==='none'?'':'none';n=n.nextElementSibling;}}</script></body></html>`,{headers:{'Content-Type':'text/html;charset=utf-8'}});
@@ -191,5 +191,5 @@ export default{
     if(u.pathname==='/'&&!u.searchParams.get('view')&&!authed(req,env))return Response.redirect(new URL('/login',req.url),302);
     let ev=[];const groupsRaw=await env.MONITORS.get('groups').catch(()=>null);try{if(env.DB){await dbInit(env);const r=await env.DB.prepare("SELECT name,url,kind,ts,code FROM events ORDER BY id DESC LIMIT 50").all();ev=r.results||[];}}catch(e){}
     return new Response(page(await load(env),authed(req,env),req.cf||{},u.searchParams.get('view')||'',(()=>{try{return JSON.parse(groupsRaw||'[]')}catch{return[]}})(),ev),{headers:{'Content-Type':'text/html;charset=utf-8'}});
-  }
+  }catch(e){return new Response('出错了：'+String(e&&e.stack||e).slice(0,500),{status:500,headers:{'Content-Type':'text/plain;charset=utf-8'}})}}
 };
