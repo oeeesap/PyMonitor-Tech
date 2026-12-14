@@ -1,0 +1,15 @@
+name = "pymonitor-workers"
+main = "worker.js"
+compatibility_date = "2026-12-01"
+
+[triggers]
+crons = ["* * * * *"]
+
+[[kv_namespaces]]
+binding = "MONITORS"
+id = "在这里填你的KV命名空间ID"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "pymonitor-db"
+database_id = "在这里填你的D1数据库ID"
